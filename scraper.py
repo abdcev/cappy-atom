@@ -19,7 +19,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # Proxy prefix
-PROXY_PREFIX = "https://ronaldo.magnitude.workers.dev/?url="
+PROXY_PREFIX = ""
 
 # Domain bulma
 MIN_NUMBER, MAX_NUMBER = 503, 535
