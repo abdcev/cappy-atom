@@ -22,7 +22,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-PROXY_PREFIX = ""
+PROXY_PREFIX = os.environ.get("PROXY_PREFIX", "")
 MIN_NUMBER, MAX_NUMBER = 503, 535
 OUTPUT_FILE, STATS_FILE = "playlist.m3u", "stats.json"
 STREAM_WAIT = 15
@@ -59,25 +59,33 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 
 
-def _check_domain(index: int, headers: dict) -> str | None:
-    candidate = f"https://atomsportv{index}.top"
+def _probe_url(url: str, headers: dict) -> str | None:
     try:
-        resp = req_lib.get(candidate, headers=headers, timeout=6, allow_redirects=True)
+        resp = req_lib.get(url, headers=headers, timeout=6, allow_redirects=True)
         if resp.status_code == 200:
             parsed = urlparse(resp.url)
             if parsed.scheme and parsed.netloc:
                 return f"{parsed.scheme}://{parsed.netloc}"
-            return candidate
+            return url.rstrip("/")
     except req_lib.RequestException as exc:
-        log.debug("Domain kontrol hatası (%s): %s", candidate, exc)
+        log.debug("URL kontrol hatası (%s): %s", url, exc)
     return None
 
 
-def find_base_url() -> str:
+def resolve_base_url() -> str:
     headers = {"User-Agent": USER_AGENT}
+    env_url = os.environ.get("TARGET_URL", "").strip()
+
+    if env_url:
+        checked = _probe_url(env_url, headers)
+        if checked:
+            log.info("TARGET_URL doğrulandı: %s", checked)
+            return checked
+        log.warning("TARGET_URL erişilemedi (%s), otomatik aramaya geçiliyor...", env_url)
+
     with ThreadPoolExecutor(max_workers=10) as pool:
         futures = {
-            pool.submit(_check_domain, i, headers): i
+            pool.submit(_probe_url, f"https://atomsportv{i}.top", headers): i
             for i in range(MIN_NUMBER, MAX_NUMBER + 1)
         }
         for future in as_completed(futures):
@@ -85,7 +93,8 @@ def find_base_url() -> str:
             if found:
                 pool.shutdown(wait=False, cancel_futures=True)
                 return found
-    return f"https://atomsportv{MIN_NUMBER}.top"
+
+    return env_url.rstrip("/") if env_url else f"https://atomsportv{MIN_NUMBER}.top"
 
 
 def is_m3u8(url: str | None) -> bool:
@@ -255,7 +264,7 @@ def write_text_atomic(path: str, content: str):
 
 
 def main():
-    base_url = find_base_url()
+    base_url = resolve_base_url()
     log.info("Aktif BASE_URL: %s | Taranacak kanal sayısı: %d", base_url, len(PAGES))
 
     driver = get_driver()
@@ -283,12 +292,26 @@ def main():
     finally:
         driver.quit()
 
+    if not channels:
+        log.error("Hiçbir kanal bulunamadı! Mevcut %s dosyası korundu.", OUTPUT_FILE)
+        write_json_atomic(
+            STATS_FILE,
+            {
+                "base_url": base_url,
+                "last_attempt": datetime.now().isoformat(),
+                "status": "empty_preserved",
+                "total_channels": 0,
+            },
+        )
+        return
+
     write_text_atomic(OUTPUT_FILE, create_m3u(channels))
     write_json_atomic(
         STATS_FILE,
         {
             "base_url": base_url,
             "last_update": datetime.now().isoformat(),
+            "status": "ok",
             "total_channels": len(channels),
             "channels": channels,
         },
