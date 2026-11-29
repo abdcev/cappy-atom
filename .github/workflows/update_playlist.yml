@@ -2,7 +2,7 @@ name: 🔄 M3U8 Playlist Güncelle
 
 on:
   schedule:
-    - cron: '*/31 * * * *'
+    - cron: '0 */4 * * *'
   workflow_dispatch:
   push:
     branches:
@@ -14,6 +14,7 @@ jobs:
   scrape:
     name: 📺 M3U8 Tara
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     permissions:
       contents: write
@@ -33,7 +34,7 @@ jobs:
       - name: 🔧 Sistem Paketleri
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             wget curl unzip xvfb \
             libasound2 \
             libatk-bridge2.0-0 \
@@ -58,13 +59,11 @@ jobs:
             libxrandr2 \
             libxss1 \
             fonts-liberation \
-            xdg-utils \
-            --no-install-recommends
-          echo "✅ Sistem paketleri tamam"
+            xdg-utils
 
       - name: 🌐 Chrome & ChromeDriver Kur
         run: |
-          LATEST=$(curl -s \
+          LATEST=$(curl -fsSL \
             "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json")
 
           CHROME_URL=$(echo "$LATEST" | python3 -c "
@@ -87,6 +86,7 @@ jobs:
 
           wget -q "$CHROME_URL" -O chrome-linux64.zip
           unzip -q chrome-linux64.zip -d chrome_tmp
+          sudo rm -rf /opt/chrome
           sudo mv chrome_tmp/chrome-linux64 /opt/chrome
           sudo ln -sf /opt/chrome/chrome /usr/local/bin/google-chrome
           sudo chmod +x /opt/chrome/chrome
@@ -99,99 +99,46 @@ jobs:
           sudo chmod +x /usr/local/bin/chromedriver
           rm -rf driver_tmp chromedriver-linux64.zip
 
-          echo "✅ Chrome: $(google-chrome --version)"
-          echo "✅ Driver: $(chromedriver --version)"
-
       - name: 📦 Python Paketleri
         run: |
-          pip install --upgrade pip
+          python -m pip install --upgrade pip
           pip install \
-            selenium==4.16.0 \
-            selenium-wire==5.1.0 \
-            beautifulsoup4==4.12.2 \
-            requests==2.31.0 \
-            lxml==4.9.3 \
-            blinker==1.7.0 \
-            pyOpenSSL==23.3.0 \
-            urllib3==1.26.18
-          echo "✅ Python paketleri tamam"
+            "selenium==4.16.0" \
+            "selenium-wire==5.1.0" \
+            "beautifulsoup4==4.12.2" \
+            "requests==2.31.0" \
+            "lxml==4.9.3" \
+            "blinker==1.6.2" \
+            "urllib3==1.26.18"
 
-      - name: 🖥️ Virtual Display
-        run: |
-          Xvfb :99 -screen 0 1920x1080x24 -ac +render -noreset &
-          sleep 2
-          echo "DISPLAY=:99" >> $GITHUB_ENV
-          echo "✅ Display başlatıldı"
-
-      - name: 🧪 Chrome Test
-        env:
-          DISPLAY: ':99'
-        run: |
-          python3 << 'EOF'
-          from selenium import webdriver
-          from selenium.webdriver.chrome.options import Options
-          from selenium.webdriver.chrome.service import Service
-
-          opts = Options()
-          opts.add_argument("--headless=new")
-          opts.add_argument("--no-sandbox")
-          opts.add_argument("--disable-dev-shm-usage")
-          opts.add_argument("--disable-gpu")
-          opts.binary_location = "/usr/local/bin/google-chrome"
-
-          service = Service(executable_path="/usr/local/bin/chromedriver")
-          driver  = webdriver.Chrome(service=service, options=opts)
-          driver.get("https://www.google.com")
-          print(f"✅ Chrome test OK: {driver.title}")
-          driver.quit()
-          EOF
-
-      # ── URL Kontrol ──────────────────────────────────
       - name: 🔎 URL Kontrol
         run: |
-          # Secret geldi mi?
           if [ -z "${{ secrets.TARGET_URL }}" ]; then
-            echo "⚠️ TARGET_URL Secret boş!"
-            echo "✅ Varsayılan URL kullanılacak"
-            echo "FINAL_URL=https://atomsportv494.top" >> $GITHUB_ENV
+            echo "⚠️ TARGET_URL Secret boş, otomatik arama kullanılacak."
+            echo "FINAL_URL=" >> "$GITHUB_ENV"
           else
-            echo "✅ TARGET_URL Secret mevcut"
-            echo "FINAL_URL=${{ secrets.TARGET_URL }}" >> $GITHUB_ENV
+            echo "✅ TARGET_URL Secret mevcut."
+            echo "FINAL_URL=${{ secrets.TARGET_URL }}" >> "$GITHUB_ENV"
           fi
 
       - name: 🔍 Scraper Çalıştır
         env:
           TARGET_URL: ${{ env.FINAL_URL }}
-          DISPLAY: ':99'
           CHROMEDRIVER_PATH: '/usr/local/bin/chromedriver'
           CHROME_BIN: '/usr/local/bin/google-chrome'
           PYTHONUNBUFFERED: '1'
         run: |
-          echo "🎯 Hedef URL: $TARGET_URL"
-          
-          # Son güvenlik kontrolü
-          if [ -z "$TARGET_URL" ]; then
-            export TARGET_URL="https://atomsportv494.top"
-            echo "⚠️ URL boş geldi, varsayılan kullanılıyor: $TARGET_URL"
-          fi
-          
-          python scraper.py
-        timeout-minutes: 30
+          xvfb-run -a python scraper.py
 
       - name: 📊 Sonuç Kontrol
         run: |
-          if [ -f "playlist.m3u" ]; then
-            COUNT=$(grep -c "#EXTINF" playlist.m3u || true)
-            if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
-              COUNT=0
-            fi
-            echo "📺 Kanal: $COUNT"
-            echo "CHANNEL_COUNT=${COUNT}" >> $GITHUB_ENV
-            cat playlist.m3u
+          if [ -f "stats.json" ]; then
+            COUNT=$(python3 -c "import json; print(json.load(open('stats.json')).get('total_channels', 0))")
           else
-            echo "❌ playlist.m3u yok!"
-            echo "CHANNEL_COUNT=0" >> $GITHUB_ENV
+            COUNT=0
           fi
+          echo "📺 Bulunan kanal: $COUNT"
+          echo "CHANNEL_COUNT=${COUNT}" >> "$GITHUB_ENV"
 
       - name: 📦 Artifact
         if: always()
@@ -205,19 +152,19 @@ jobs:
             *.html
           retention-days: 7
 
-      - name: ⚙️ Git Ayarla
+      - name: 💾 Commit & Push (Korumalı)
+        if: env.CHANNEL_COUNT != '0'
         run: |
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config user.name  "github-actions[bot]"
+          git config user.name "github-actions[bot]"
 
-      - name: 💾 Commit & Push
-        run: |
-          git add playlist.m3u stats.json logs/ 2>/dev/null || true
+          git add playlist.m3u stats.json 2>/dev/null || true
           if git diff --staged --quiet; then
             echo "ℹ️ Değişiklik yok"
           else
             COUNT="${{ env.CHANNEL_COUNT }}"
-            git commit -m "🔄 ${COUNT} kanal | $(date '+%Y-%m-%d %H:%M UTC')"
+            git commit -m "🔄 ${COUNT} kanal \vert{}$(date -u '+%Y-%m-%d %H:%M UTC')"
+            git pull --rebase --autostash origin main
             git push
             echo "✅ Push tamam"
           fi
@@ -225,19 +172,19 @@ jobs:
       - name: 📋 Özet
         if: always()
         run: |
-          COUNT="${{ env.CHANNEL_COUNT }}"
+          COUNT="${{ env.CHANNEL_COUNT:-0 }}"
           RAW="https://raw.githubusercontent.com/${{ github.repository }}/main/playlist.m3u"
           {
             echo "## 📺 Playlist Raporu"
             echo "| Alan | Değer |"
             echo "|------|-------|"
-            echo "| 📅 Tarih | $(date '+%Y-%m-%d %H:%M UTC') |"
-            echo "| 🎯 URL | ${{ env.FINAL_URL }} |"
+            echo "| 📅 Tarih | $(date -u '+%Y-%m-%d %H:%M UTC') |"
+            echo "| 🎯 URL | ${FINAL_URL:-Otomatik} |"
             echo "| 📺 Kanal | ${COUNT} |"
             echo "| ✅ Durum | ${{ job.status }} |"
             echo ""
             echo "### 📥 Playlist URL"
-            echo '```'
+            echo '```text'
             echo "${RAW}"
             echo '```'
-          } >> $GITHUB_STEP_SUMMARY
+          } >> "$GITHUB_STEP_SUMMARY"
