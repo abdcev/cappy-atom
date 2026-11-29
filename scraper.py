@@ -1,5 +1,4 @@
 import os
-import re
 import json
 import time
 import logging
@@ -7,6 +6,11 @@ from datetime import datetime
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests as req_lib
+
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
 
 os.makedirs("logs", exist_ok=True)
 logging.basicConfig(
@@ -47,16 +51,6 @@ PAGES = [
     {"slug": "matches?id=tivibu-spor-3",     "name": "Tivibu Spor 3",     "group": "Spor"},
     {"slug": "matches?id=tivibu-spor-4",     "name": "Tivibu Spor 4",     "group": "Spor"},
 ]
-
-try:
-    from seleniumwire import webdriver
-except ImportError:
-    log.error("Selenium Wire kurulu değil. Kurmak için: pip install selenium-wire")
-    raise SystemExit(1)
-
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.common.by import By
 
 
 def _probe_url(url: str, headers: dict) -> str | None:
@@ -110,9 +104,11 @@ def get_driver():
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
+    options.add_argument("--ignore-certificate-errors")
     options.add_argument("--window-size=1920,1080")
     options.add_argument(f"--user-agent={USER_AGENT}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
 
     chrome_bin = os.environ.get("CHROME_BIN", "/usr/bin/google-chrome")
     if os.path.exists(chrome_bin):
@@ -121,11 +117,8 @@ def get_driver():
     chromedriver_path = os.environ.get("CHROMEDRIVER_PATH", "/usr/local/bin/chromedriver")
     service = Service(executable_path=chromedriver_path)
 
-    driver = webdriver.Chrome(
-        service=service,
-        options=options,
-        seleniumwire_options={"verify_ssl": False, "disable_capture": False},
-    )
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.execute_cdp_cmd("Network.enable", {})
     driver.execute_script(
         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
     )
@@ -150,8 +143,7 @@ def _try_play_in_current_context(driver) -> bool:
     ]
     for sel in selectors:
         try:
-            elements = driver.find_elements(By.CSS_SELECTOR, sel)
-            for el in elements:
+            for el in driver.find_elements(By.CSS_SELECTOR, sel):
                 if el.is_displayed():
                     driver.execute_script("arguments[0].click();", el)
                     clicked = True
@@ -166,8 +158,7 @@ def click_play(driver, depth: int = 0, max_depth: int = 2):
         return
     _try_play_in_current_context(driver)
 
-    iframes = driver.find_elements(By.TAG_NAME, "iframe")
-    for frame in iframes:
+    for frame in driver.find_elements(By.TAG_NAME, "iframe"):
         try:
             driver.switch_to.frame(frame)
             click_play(driver, depth + 1, max_depth)
@@ -206,22 +197,56 @@ def find_m3u8_in_dom(driver) -> str | None:
     return None
 
 
+def _extract_m3u8_from_perf_logs(driver, fallback_referer: str) -> dict | None:
+    try:
+        entries = driver.get_log("performance")
+    except Exception as exc:
+        log.debug("Performance log okunamadı: %s", exc)
+        return None
+
+    for entry in entries:
+        try:
+            msg = json.loads(entry.get("message", "{}")).get("message", {})
+            method = msg.get("method", "")
+            params = msg.get("params", {})
+
+            if method == "Network.requestWillBeSent":
+                req = params.get("request", {})
+                url = req.get("url")
+                if is_m3u8(url):
+                    headers = req.get("headers") or {}
+                    referer = headers.get("Referer") or headers.get("referer") or fallback_referer
+                    return {"url": url, "referer": referer}
+
+            elif method == "Network.responseReceived":
+                url = (params.get("response") or {}).get("url")
+                if is_m3u8(url):
+                    return {"url": url, "referer": fallback_referer}
+        except Exception as exc:
+            log.debug("Log kaydı işlenemedi: %s", exc)
+    return None
+
+
 def scrape_page(driver, page: dict, base_url: str) -> dict | None:
     url = f"{base_url}/{page['slug']}"
     log.info("Kanal taranıyor: %s -> %s", page["name"], url)
 
-    del driver.requests
+    # Önceki sayfanın birikmiş loglarını temizle
+    try:
+        driver.get_log("performance")
+    except Exception:
+        pass
+
     driver.get(url)
     time.sleep(2)
     click_play(driver)
 
     start = time.monotonic()
     while time.monotonic() - start < STREAM_WAIT:
-        for req in list(driver.requests):
-            if req.response and is_m3u8(req.url):
-                referer = req.headers.get("Referer") or url
-                log.info("Ağ isteğinden M3U8 bulundu: %s", req.url)
-                return {"url": req.url, "referer": referer}
+        found = _extract_m3u8_from_perf_logs(driver, fallback_referer=url)
+        if found:
+            log.info("Ağ logundan M3U8 bulundu: %s", found["url"])
+            return found
         time.sleep(0.5)
 
     dom_url = find_m3u8_in_dom(driver)
